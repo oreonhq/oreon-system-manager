@@ -199,7 +199,11 @@ void ReposPage::removeRepo()
     setBusy(true);
     emit activity(QStringLiteral("Remove repo %1").arg(id));
     const QString path = QStringLiteral("/etc/yum.repos.d/%1.repo").arg(id);
-    m_runner->startPkexec({QStringLiteral("rm"), QStringLiteral("-f"), path});
+    // Use the absolute path to the real rm. Root Protection puts a wrapper shim
+    // named "rm" first in PATH, and pkexec resolves that symlink to the shim
+    // script itself, so the shim sees "-f" as the command name and fails with
+    // "root-protection: cannot find real '-f' to run".
+    m_runner->startPkexec({QStringLiteral("/usr/bin/rm"), QStringLiteral("-f"), path});
 }
 
 void ReposPage::onOutput(const QString &text, bool isStdout)
