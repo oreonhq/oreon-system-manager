@@ -39,6 +39,11 @@ void ProcessRunner::start(const QString &program, const QStringList &args)
     env.insert(QStringLiteral("LANG"), QStringLiteral("C.UTF-8"));
     m_proc->setProcessEnvironment(env);
     m_proc->setProcessChannelMode(QProcess::SeparateChannels);
+    // Give commands /dev/null as stdin so a tool that asks a question gets EOF
+    // instead of waiting forever on a prompt nobody can answer. pkexec keeps
+    // the default stdin in case it falls back to its text authentication agent.
+    if (program != QLatin1String("pkexec"))
+        m_proc->setStandardInputFile(QProcess::nullDevice());
 
     connect(m_proc, &QProcess::readyReadStandardOutput, this, [this]() {
         const QString text = QString::fromUtf8(m_proc->readAllStandardOutput());
