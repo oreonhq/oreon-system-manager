@@ -185,7 +185,7 @@ void MainWindow::showAbout()
     box.setIconPixmap(QPixmap(QStringLiteral(":/org/oreon/SystemManager/logo.png"))
                           .scaled(64, 64, Qt::KeepAspectRatio, Qt::SmoothTransformation));
     box.setText(QStringLiteral(
-        "<b>Oreon System Manager</b> 1.0.3<br>"
+        "<b>Oreon System Manager</b> 1.0.4<br>"
         "Packages, repos, containers, and drivers for Oreon.<br><br>"
         "License: GPL-3.0<br>"
         "App ID: org.oreon.SystemManager<br><br>"
