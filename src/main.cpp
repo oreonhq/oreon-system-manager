@@ -9,7 +9,7 @@ int main(int argc, char *argv[])
 {
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("Oreon System Manager"));
-    app.setApplicationVersion(QStringLiteral("1.0.4"));
+    app.setApplicationVersion(QStringLiteral("1.0.5"));
     app.setOrganizationName(QStringLiteral("org.oreon"));
     app.setOrganizationDomain(QStringLiteral("oreonhq.com"));
     app.setDesktopFileName(QStringLiteral("oreon-system-manager"));
