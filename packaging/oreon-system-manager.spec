@@ -35,8 +35,10 @@ and hardware driver suggestions with a Qt6 GUI.
 # cmake already installs binary/desktop/icon/policy; ensure paths exist
 install -Dm644 packaging/oreon-system-manager.desktop \
   %{buildroot}%{_datadir}/applications/oreon-system-manager.desktop
-install -Dm644 assets/logo.png \
-  %{buildroot}%{_datadir}/icons/hicolor/200x200/apps/oreon-system-manager.png
+for size in 16 22 24 32 48 64 128 256 512; do
+  install -Dm644 assets/icons/oreon-system-manager-${size}.png \
+    %{buildroot}%{_datadir}/icons/hicolor/${size}x${size}/apps/oreon-system-manager.png
+done
 install -Dm644 packaging/org.oreon.SystemManager.policy \
   %{buildroot}%{_datadir}/polkit-1/actions/org.oreon.SystemManager.policy
 

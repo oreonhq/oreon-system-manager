@@ -4,6 +4,7 @@ BINARY := oreon-system-manager
 PREFIX ?= /usr
 DESTDIR ?=
 BUILD_DIR ?= build
+ICON_SIZES := 16 22 24 32 48 64 128 256 512
 JOBS ?= $(shell nproc)
 
 help:
@@ -35,8 +36,10 @@ clean:
 
 install: release
 	install -Dm755 $(BUILD_DIR)/$(BINARY) $(DESTDIR)$(PREFIX)/bin/$(BINARY)
-	install -Dm644 assets/logo.png \
-		$(DESTDIR)$(PREFIX)/share/icons/hicolor/200x200/apps/$(BINARY).png
+	for size in $(ICON_SIZES); do \
+		install -Dm644 assets/icons/$(BINARY)-$$size.png \
+			$(DESTDIR)$(PREFIX)/share/icons/hicolor/$${size}x$${size}/apps/$(BINARY).png; \
+	done
 	install -Dm644 packaging/$(BINARY).desktop \
 		$(DESTDIR)$(PREFIX)/share/applications/$(BINARY).desktop
 	install -Dm644 packaging/org.oreon.SystemManager.policy \
@@ -45,6 +48,9 @@ install: release
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/$(BINARY)
+	for size in $(ICON_SIZES); do \
+		rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/$${size}x$${size}/apps/$(BINARY).png; \
+	done
 	rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/200x200/apps/$(BINARY).png
 	rm -f $(DESTDIR)$(PREFIX)/share/applications/$(BINARY).desktop
 	rm -f $(DESTDIR)$(PREFIX)/share/polkit-1/actions/org.oreon.SystemManager.policy

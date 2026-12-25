@@ -53,8 +53,12 @@ target_link_libraries(oreon-system-manager PRIVATE
 install(TARGETS oreon-system-manager RUNTIME DESTINATION bin)
 install(FILES packaging/oreon-system-manager.desktop
         DESTINATION share/applications)
-install(FILES assets/logo.png
-        DESTINATION share/icons/hicolor/200x200/apps
-        RENAME oreon-system-manager.png)
+# Standard hicolor sizes. hicolor/200x200 is not listed in hicolor's index.theme,
+# so icon themes never look there.
+foreach(size 16 22 24 32 48 64 128 256 512)
+    install(FILES assets/icons/oreon-system-manager-${size}.png
+            DESTINATION share/icons/hicolor/${size}x${size}/apps
+            RENAME oreon-system-manager.png)
+endforeach()
 install(FILES packaging/org.oreon.SystemManager.policy
         DESTINATION share/polkit-1/actions)
