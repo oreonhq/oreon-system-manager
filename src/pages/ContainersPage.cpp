@@ -19,6 +19,160 @@
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <QRegularExpression>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+
+namespace {
+
+struct Preset
+{
+    QString label;
+    QString image;
+    QString name;
+};
+
+// One dialog for both Docker and Distrobox creation.
+class CreateContainerDialog : public QDialog
+{
+public:
+    CreateContainerDialog(bool docker, QWidget *parent)
+        : QDialog(parent)
+        , m_docker(docker)
+    {
+        setWindowTitle(docker ? QStringLiteral("Create Docker Container")
+                              : QStringLiteral("Create Distrobox Container"));
+        setModal(true);
+
+        if (docker) {
+            m_presets = {
+                {QStringLiteral("Ubuntu"), QStringLiteral("ubuntu:latest"), QStringLiteral("ubuntu")},
+                {QStringLiteral("Fedora"), QStringLiteral("fedora:latest"), QStringLiteral("fedora")},
+                {QStringLiteral("Debian"), QStringLiteral("debian:latest"), QStringLiteral("debian")},
+                {QStringLiteral("Alpine"), QStringLiteral("alpine:latest"), QStringLiteral("alpine")},
+                {QStringLiteral("Nginx"), QStringLiteral("nginx:latest"), QStringLiteral("nginx")},
+                {QStringLiteral("PostgreSQL"), QStringLiteral("postgres:latest"), QStringLiteral("postgres")},
+                {QStringLiteral("Redis"), QStringLiteral("redis:latest"), QStringLiteral("redis")},
+                {QStringLiteral("Python"), QStringLiteral("python:latest"), QStringLiteral("python")},
+                {QStringLiteral("Node.js"), QStringLiteral("node:latest"), QStringLiteral("node")},
+            };
+        } else {
+            m_presets = {
+                {QStringLiteral("Fedora"), QStringLiteral("registry.fedoraproject.org/fedora-toolbox:latest"), QStringLiteral("fedora")},
+                {QStringLiteral("Ubuntu"), QStringLiteral("quay.io/toolbx/ubuntu-toolbox:latest"), QStringLiteral("ubuntu")},
+                {QStringLiteral("Debian"), QStringLiteral("debian:latest"), QStringLiteral("debian")},
+                {QStringLiteral("Arch Linux"), QStringLiteral("quay.io/toolbx/arch-toolbox:latest"), QStringLiteral("arch")},
+                {QStringLiteral("Alpine"), QStringLiteral("alpine:latest"), QStringLiteral("alpine")},
+                {QStringLiteral("openSUSE Tumbleweed"), QStringLiteral("registry.opensuse.org/opensuse/distrobox:latest"), QStringLiteral("opensuse")},
+            };
+        }
+
+        m_preset = new QComboBox(this);
+        for (const Preset &p : m_presets)
+            m_preset->addItem(p.label);
+        m_preset->addItem(QStringLiteral("Custom image"));
+
+        m_name = new QLineEdit(this);
+        m_image = new QLineEdit(this);
+        m_image->setPlaceholderText(QStringLiteral("Image, for example fedora:latest"));
+
+        auto *form = new QFormLayout;
+        form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+        form->addRow(QStringLiteral("Preset:"), m_preset);
+        form->addRow(QStringLiteral("Name:"), m_name);
+        form->addRow(QStringLiteral("Image:"), m_image);
+
+        if (docker) {
+            m_ports = new QLineEdit(this);
+            m_ports->setPlaceholderText(QStringLiteral("Optional, for example 8080:80"));
+            form->addRow(QStringLiteral("Ports:"), m_ports);
+            m_start = new QCheckBox(QStringLiteral("Start container after creating"), this);
+            form->addRow(QString(), m_start);
+            connect(m_ports, &QLineEdit::textChanged, this, [this]() { updateButtons(); });
+        }
+
+        m_buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+        m_buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("Create"));
+        connect(m_buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+        connect(m_buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+
+        auto *lay = new QVBoxLayout(this);
+        lay->addLayout(form);
+        lay->addWidget(m_buttons);
+
+        connect(m_preset, &QComboBox::currentIndexChanged, this, [this](int) { applyPreset(); });
+        connect(m_name, &QLineEdit::textEdited, this, [this]() {
+            m_nameEdited = true;
+            updateButtons();
+        });
+        connect(m_image, &QLineEdit::textChanged, this, [this]() { updateButtons(); });
+
+        applyPreset();
+        resize(420, sizeHint().height());
+    }
+
+    QString containerName() const { return m_name->text().trimmed(); }
+    QString image() const { return m_image->text().trimmed(); }
+    bool startAfterCreate() const { return m_start && m_start->isChecked(); }
+
+    QStringList portMappings() const
+    {
+        if (!m_ports)
+            return {};
+        QString text = m_ports->text().trimmed();
+        text.replace(QLatin1Char(','), QLatin1Char(' '));
+        return text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    }
+
+private:
+    void applyPreset()
+    {
+        const int idx = m_preset->currentIndex();
+        if (idx >= 0 && idx < m_presets.size()) {
+            const Preset &p = m_presets.at(idx);
+            m_image->setText(p.image);
+            if (!m_nameEdited)
+                m_name->setText(p.name);
+        } else {
+            // Custom image: let the user type their own.
+            m_image->clear();
+            m_image->setFocus();
+        }
+        updateButtons();
+    }
+
+    static bool validPorts(const QStringList &ports)
+    {
+        static const QRegularExpression re(QStringLiteral(
+            "^(?:(?:\\d{1,3}\\.){3}\\d{1,3}:)?(?:\\d{1,5}(?:-\\d{1,5})?:)?\\d{1,5}(?:-\\d{1,5})?(?:/(?:tcp|udp|sctp))?$"));
+        for (const QString &p : ports) {
+            if (!re.match(p).hasMatch())
+                return false;
+        }
+        return true;
+    }
+
+    void updateButtons()
+    {
+        const bool ok = !containerName().isEmpty() && !image().isEmpty()
+                        && validPorts(portMappings());
+        m_buttons->button(QDialogButtonBox::Ok)->setEnabled(ok);
+    }
+
+    bool m_docker = false;
+    QList<Preset> m_presets;
+    QComboBox *m_preset = nullptr;
+    QLineEdit *m_name = nullptr;
+    QLineEdit *m_image = nullptr;
+    QLineEdit *m_ports = nullptr;
+    QCheckBox *m_start = nullptr;
+    QDialogButtonBox *m_buttons = nullptr;
+    bool m_nameEdited = false;
+};
+
+} // namespace
 
 ContainersPage::ContainersPage(QWidget *parent)
     : QWidget(parent)
@@ -105,12 +259,14 @@ void ContainersPage::buildDockerTab()
     more->setText(QStringLiteral("More"));
     more->setPopupMode(QToolButton::InstantPopup);
     auto *menu = new QMenu(more);
-    menu->addAction(QStringLiteral("Create"), this, &ContainersPage::dockerCreate);
     menu->addAction(QStringLiteral("Pull"), this, &ContainersPage::dockerPull);
     menu->addAction(QStringLiteral("Logs"), this, &ContainersPage::dockerLogs);
     menu->addAction(QStringLiteral("Restart"), this, &ContainersPage::dockerRestart);
     menu->addAction(QStringLiteral("Refresh"), this, &ContainersPage::refreshDocker);
     more->setMenu(menu);
+    auto *create = new QPushButton(QStringLiteral("Create"), page);
+    connect(create, &QPushButton::clicked, this, &ContainersPage::dockerCreate);
+    row->addWidget(create);
     row->addWidget(start);
     row->addWidget(stop);
     row->addWidget(remove);
@@ -169,10 +325,12 @@ void ContainersPage::buildDistroboxTab()
     more->setText(QStringLiteral("More"));
     more->setPopupMode(QToolButton::InstantPopup);
     auto *menu = new QMenu(more);
-    menu->addAction(QStringLiteral("Create"), this, &ContainersPage::distroCreate);
     menu->addAction(QStringLiteral("Export"), this, &ContainersPage::distroExport);
     menu->addAction(QStringLiteral("Refresh"), this, &ContainersPage::refreshDistrobox);
     more->setMenu(menu);
+    auto *create = new QPushButton(QStringLiteral("Create"), page);
+    connect(create, &QPushButton::clicked, this, &ContainersPage::distroCreate);
+    row->addWidget(create);
     row->addWidget(enter);
     row->addWidget(stop);
     row->addWidget(remove);
@@ -389,16 +547,27 @@ void ContainersPage::dockerRemove()
 }
 void ContainersPage::dockerCreate()
 {
-    bool ok = false;
-    const QString image = QInputDialog::getText(this, QStringLiteral("Create container"),
-        QStringLiteral("Image name:"), QLineEdit::Normal, QStringLiteral("fedora:latest"), &ok).trimmed();
-    if (!ok || image.isEmpty()) return;
-    const QString name = QInputDialog::getText(this, QStringLiteral("Create container"),
-        QStringLiteral("Container name:"), QLineEdit::Normal, QString(), &ok).trimmed();
-    if (!ok || name.isEmpty()) return;
+    CreateContainerDialog dlg(true, this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    const QString name = dlg.containerName();
+    const QString image = dlg.image();
+    if (name.isEmpty() || image.isEmpty())
+        return;
+
+    QStringList args;
+    if (dlg.startAfterCreate())
+        args << QStringLiteral("run") << QStringLiteral("-d");
+    else
+        args << QStringLiteral("create");
+    args << QStringLiteral("--name") << name;
+    for (const QString &port : dlg.portMappings())
+        args << QStringLiteral("-p") << port;
+    args << image;
+
     m_mode = Mode::Action; m_output->clear(); m_output->expand(); setBusy(true);
     emit activity(QStringLiteral("docker create %1").arg(name));
-    m_runner->start(QStringLiteral("docker"), {QStringLiteral("create"), QStringLiteral("--name"), name, image});
+    m_runner->start(QStringLiteral("docker"), args);
 }
 void ContainersPage::dockerPull()
 {
@@ -420,17 +589,18 @@ void ContainersPage::dockerLogs()
 
 void ContainersPage::distroCreate()
 {
-    bool ok = false;
-    const QString name = QInputDialog::getText(this, QStringLiteral("Create Distrobox"),
-        QStringLiteral("Name:"), QLineEdit::Normal, QStringLiteral("fedora"), &ok).trimmed();
-    if (!ok || name.isEmpty()) return;
-    const QString image = QInputDialog::getText(this, QStringLiteral("Create Distrobox"),
-        QStringLiteral("Image:"), QLineEdit::Normal,
-        QStringLiteral("registry.fedoraproject.org/fedora-toolbox:latest"), &ok).trimmed();
-    if (!ok || image.isEmpty()) return;
+    CreateContainerDialog dlg(false, this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    const QString name = dlg.containerName();
+    const QString image = dlg.image();
+    if (name.isEmpty() || image.isEmpty())
+        return;
     m_mode = Mode::Action; m_output->clear(); m_output->expand(); setBusy(true);
     emit activity(QStringLiteral("distrobox create %1").arg(name));
-    m_runner->start(QStringLiteral("distrobox"), {QStringLiteral("create"), QStringLiteral("-n"), name, QStringLiteral("-i"), image});
+    // --yes answers the image download prompt, which otherwise waits on stdin.
+    m_runner->start(QStringLiteral("distrobox"), {QStringLiteral("create"), QStringLiteral("--yes"),
+                                                 QStringLiteral("-n"), name, QStringLiteral("-i"), image});
 }
 void ContainersPage::distroEnter()
 {
