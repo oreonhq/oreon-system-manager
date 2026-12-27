@@ -25,6 +25,9 @@
 #include <QDialogButtonBox>
 #include <QFormLayout>
 
+#include <pwd.h>
+#include <unistd.h>
+
 namespace {
 
 struct Preset
@@ -171,6 +174,66 @@ private:
     QDialogButtonBox *m_buttons = nullptr;
     bool m_nameEdited = false;
 };
+
+} // namespace
+
+namespace {
+
+QString currentUserName()
+{
+    if (const struct passwd *pw = getpwuid(geteuid())) {
+        if (pw->pw_name && *pw->pw_name)
+            return QString::fromLocal8Bit(pw->pw_name);
+    }
+    return qEnvironmentVariable("USER");
+}
+
+// Runs as root through pkexec. $1 is the user name, passed as a positional
+// argument so it is never parsed by the shell.
+QString dockerAccessScript(bool installFirst)
+{
+    QString script;
+    if (installFirst)
+        script += QStringLiteral("dnf install --assumeyes docker || exit 1\n");
+    script += QStringLiteral(
+        "user=$1\n"
+        "[ -n \"$user\" ] || { echo 'No user name given.' >&2; exit 1; }\n"
+        "groupadd -f docker || exit 1\n"
+        "usermod -aG docker \"$user\" || exit 1\n"
+        // docker.socket refuses to start while the docker group is missing,
+        // and a failed socket blocks docker.service, so reset and start both.
+        "systemctl reset-failed docker.socket docker.service >/dev/null 2>&1\n"
+        "systemctl enable docker.socket docker.service >/dev/null 2>&1\n"
+        "systemctl start docker.socket || exit 1\n"
+        "systemctl start docker.service || exit 1\n"
+        "i=0\n"
+        "while [ ! -S /var/run/docker.sock ] && [ $i -lt 10 ]; do sleep 1; i=$((i+1)); done\n"
+        "[ -S /var/run/docker.sock ] || { echo 'Docker socket did not appear.' >&2; exit 1; }\n"
+        // Group membership only applies after the next login, so grant this
+        // user access to the socket directly for the current session.
+        "if ! command -v setfacl >/dev/null 2>&1; then\n"
+        "  dnf install --assumeyes acl >/dev/null 2>&1\n"
+        "fi\n"
+        "if command -v setfacl >/dev/null 2>&1; then\n"
+        "  setfacl -m \"u:$user:rw\" /var/run/docker.sock || exit 1\n"
+        "else\n"
+        "  echo 'setfacl is not available. Log out and back in to use Docker.' >&2\n"
+        "fi\n"
+        "exit 0\n");
+    return script;
+}
+
+bool isDockerAccessError(const QString &text)
+{
+    const QString t = text.toLower();
+    if (t.contains(QLatin1String("permission denied")) && t.contains(QLatin1String("docker.sock")))
+        return true;
+    if (t.contains(QLatin1String("cannot connect to the docker daemon")))
+        return true;
+    if (t.contains(QLatin1String("is the docker daemon running")))
+        return true;
+    return false;
+}
 
 } // namespace
 
@@ -424,6 +487,29 @@ QString ContainersPage::selectedFlatpakId() const
     return it ? it->text() : QString();
 }
 
+void ContainersPage::runDocker(const QStringList &args)
+{
+    m_lastDockerArgs = args;
+    m_dockerCommandActive = true;
+    m_dockerSetupTried = false;
+    m_errBuffer.clear();
+    m_runner->start(QStringLiteral("docker"), args);
+}
+
+void ContainersPage::startDockerAccessSetup(bool installFirst)
+{
+    m_dockerSetupTried = true;
+    m_modeBeforeSetup = m_mode;
+    m_mode = Mode::DockerSetup;
+    m_output->expand();
+    m_output->append(installFirst ? QStringLiteral("Installing Docker and setting up access...") + QLatin1Char('\n')
+                                  : QStringLiteral("Setting up Docker access...") + QLatin1Char('\n'));
+    setBusy(true);
+    emit activity(QStringLiteral("Set up Docker access"));
+    m_runner->startPkexec({QStringLiteral("/bin/sh"), QStringLiteral("-c"), dockerAccessScript(installFirst),
+                           QStringLiteral("oreon-system-manager"), currentUserName()});
+}
+
 void ContainersPage::refreshDocker()
 {
     const bool has = toolExists(QStringLiteral("docker"));
@@ -436,10 +522,15 @@ void ContainersPage::refreshDocker()
     if (m_runner->isRunning())
         m_runner->cancel();
     m_buffer.clear();
+    m_errBuffer.clear();
     m_mode = Mode::DockerList;
     m_dockerTable->setRowCount(0);
     m_output->collapse();
     setBusy(true);
+    m_lastDockerArgs = {QStringLiteral("ps"), QStringLiteral("-a"),
+                        QStringLiteral("--format"), QStringLiteral("{{.Names}}\t{{.Status}}\t{{.Image}}")};
+    m_dockerSetupTried = false;
+    m_dockerCommandActive = true;
     m_runner->start(QStringLiteral("docker"),
                     {QStringLiteral("ps"), QStringLiteral("-a"),
                      QStringLiteral("--format"), QStringLiteral("{{.Names}}\t{{.Status}}\t{{.Image}}")});
@@ -461,6 +552,7 @@ void ContainersPage::refreshDistrobox()
     m_distroTable->setRowCount(0);
     m_output->collapse();
     setBusy(true);
+    m_dockerCommandActive = false;
     m_runner->start(QStringLiteral("distrobox"), {QStringLiteral("list")});
 }
 
@@ -482,6 +574,7 @@ void ContainersPage::refreshFlatpak()
     m_flatpakTable->setRowCount(0);
     m_output->collapse();
     setBusy(true);
+    m_dockerCommandActive = false;
     m_runner->start(QStringLiteral("flatpak"),
                     {QStringLiteral("list"), QStringLiteral("--app"),
                      QStringLiteral("--columns=name,application,version")});
@@ -494,8 +587,12 @@ void ContainersPage::installDocker()
     m_output->expand();
     setBusy(true);
     emit activity(QStringLiteral("Install docker"));
-    m_runner->startPkexec({QStringLiteral("dnf"), QStringLiteral("install"), QStringLiteral("--assumeyes"),
-                           QStringLiteral("docker")});
+    m_modeBeforeSetup = Mode::Action;
+    m_mode = Mode::DockerSetup;
+    m_dockerSetupTried = true;
+    m_lastDockerArgs.clear();
+    m_runner->startPkexec({QStringLiteral("/bin/sh"), QStringLiteral("-c"), dockerAccessScript(true),
+                           QStringLiteral("oreon-system-manager"), currentUserName()});
 }
 
 void ContainersPage::installDistrobox()
@@ -505,6 +602,7 @@ void ContainersPage::installDistrobox()
     m_output->expand();
     setBusy(true);
     emit activity(QStringLiteral("Install distrobox"));
+    m_dockerCommandActive = false;
     m_runner->startPkexec({QStringLiteral("dnf"), QStringLiteral("install"), QStringLiteral("--assumeyes"),
                            QStringLiteral("distrobox")});
 }
@@ -515,7 +613,7 @@ void ContainersPage::dockerStart()
     if (n.isEmpty()) return;
     m_mode = Mode::Action; m_output->clear(); m_output->expand(); setBusy(true);
     emit activity(QStringLiteral("docker start %1").arg(n));
-    m_runner->start(QStringLiteral("docker"), {QStringLiteral("start"), n});
+    runDocker({QStringLiteral("start"), n});
 }
 void ContainersPage::dockerStop()
 {
@@ -523,14 +621,14 @@ void ContainersPage::dockerStop()
     if (n.isEmpty()) return;
     m_mode = Mode::Action; m_output->clear(); m_output->expand(); setBusy(true);
     emit activity(QStringLiteral("docker stop %1").arg(n));
-    m_runner->start(QStringLiteral("docker"), {QStringLiteral("stop"), n});
+    runDocker({QStringLiteral("stop"), n});
 }
 void ContainersPage::dockerRestart()
 {
     const QString n = selectedDockerName();
     if (n.isEmpty()) return;
     m_mode = Mode::Action; m_output->clear(); m_output->expand(); setBusy(true);
-    m_runner->start(QStringLiteral("docker"), {QStringLiteral("restart"), n});
+    runDocker({QStringLiteral("restart"), n});
 }
 void ContainersPage::dockerRemove()
 {
@@ -543,7 +641,7 @@ void ContainersPage::dockerRemove()
     }
     m_mode = Mode::Action; m_output->clear(); m_output->expand(); setBusy(true);
     emit activity(QStringLiteral("docker rm %1").arg(n));
-    m_runner->start(QStringLiteral("docker"), {QStringLiteral("rm"), QStringLiteral("-f"), n});
+    runDocker({QStringLiteral("rm"), QStringLiteral("-f"), n});
 }
 void ContainersPage::dockerCreate()
 {
@@ -567,7 +665,7 @@ void ContainersPage::dockerCreate()
 
     m_mode = Mode::Action; m_output->clear(); m_output->expand(); setBusy(true);
     emit activity(QStringLiteral("docker create %1").arg(name));
-    m_runner->start(QStringLiteral("docker"), args);
+    runDocker(args);
 }
 void ContainersPage::dockerPull()
 {
@@ -577,14 +675,14 @@ void ContainersPage::dockerPull()
     if (!ok || image.isEmpty()) return;
     m_mode = Mode::Action; m_output->clear(); m_output->expand(); setBusy(true);
     emit activity(QStringLiteral("docker pull %1").arg(image));
-    m_runner->start(QStringLiteral("docker"), {QStringLiteral("pull"), image});
+    runDocker({QStringLiteral("pull"), image});
 }
 void ContainersPage::dockerLogs()
 {
     const QString n = selectedDockerName();
     if (n.isEmpty()) return;
     m_mode = Mode::Action; m_output->clear(); m_output->expand(); setBusy(true);
-    m_runner->start(QStringLiteral("docker"), {QStringLiteral("logs"), QStringLiteral("--tail"), QStringLiteral("200"), n});
+    runDocker({QStringLiteral("logs"), QStringLiteral("--tail"), QStringLiteral("200"), n});
 }
 
 void ContainersPage::distroCreate()
@@ -599,6 +697,7 @@ void ContainersPage::distroCreate()
     m_mode = Mode::Action; m_output->clear(); m_output->expand(); setBusy(true);
     emit activity(QStringLiteral("distrobox create %1").arg(name));
     // --yes answers the image download prompt, which otherwise waits on stdin.
+    m_dockerCommandActive = false;
     m_runner->start(QStringLiteral("distrobox"), {QStringLiteral("create"), QStringLiteral("--yes"),
                                                  QStringLiteral("-n"), name, QStringLiteral("-i"), image});
 }
@@ -632,6 +731,7 @@ void ContainersPage::distroStop()
     const QString n = selectedDistroName();
     if (n.isEmpty()) return;
     m_mode = Mode::Action; m_output->clear(); m_output->expand(); setBusy(true);
+    m_dockerCommandActive = false;
     m_runner->start(QStringLiteral("distrobox"), {QStringLiteral("stop"), n});
 }
 void ContainersPage::distroRemove()
@@ -645,6 +745,7 @@ void ContainersPage::distroRemove()
     }
     m_mode = Mode::Action; m_output->clear(); m_output->expand(); setBusy(true);
     emit activity(QStringLiteral("distrobox rm %1").arg(n));
+    m_dockerCommandActive = false;
     m_runner->start(QStringLiteral("distrobox"), {QStringLiteral("rm"), QStringLiteral("-f"), n});
 }
 void ContainersPage::distroExport()
@@ -656,6 +757,7 @@ void ContainersPage::distroExport()
         QStringLiteral("App binary name inside the box:"), QLineEdit::Normal, QString(), &ok).trimmed();
     if (!ok || app.isEmpty()) return;
     m_mode = Mode::Action; m_output->clear(); m_output->expand(); setBusy(true);
+    m_dockerCommandActive = false;
     m_runner->start(QStringLiteral("distrobox"),
                     {QStringLiteral("enter"), n, QStringLiteral("--"),
                      QStringLiteral("distrobox-export"), QStringLiteral("--app"), app});
@@ -669,6 +771,7 @@ void ContainersPage::flatpakInstall()
     if (!ok || app.isEmpty()) return;
     m_mode = Mode::Action; m_output->clear(); m_output->expand(); setBusy(true);
     emit activity(QStringLiteral("flatpak install %1").arg(app));
+    m_dockerCommandActive = false;
     m_runner->start(QStringLiteral("flatpak"),
                     {QStringLiteral("install"), QStringLiteral("-y"), QStringLiteral("flathub"), app});
 }
@@ -682,11 +785,14 @@ void ContainersPage::flatpakUninstall()
             return;
     }
     m_mode = Mode::Action; m_output->clear(); m_output->expand(); setBusy(true);
+    m_dockerCommandActive = false;
     m_runner->start(QStringLiteral("flatpak"), {QStringLiteral("uninstall"), QStringLiteral("-y"), id});
 }
 
 void ContainersPage::onOutput(const QString &text, bool isStdout)
 {
+    if (!isStdout)
+        m_errBuffer += text;
     if (m_mode == Mode::DockerList || m_mode == Mode::DistroList || m_mode == Mode::FlatpakList) {
         if (isStdout)
             m_buffer += text;
@@ -699,7 +805,47 @@ void ContainersPage::onOutput(const QString &text, bool isStdout)
 
 void ContainersPage::onFinished(int code, QProcess::ExitStatus st)
 {
+    if (m_mode == Mode::DockerSetup) {
+        m_output->append(ProcessRunner::formatResult(code, st));
+        if (code == 0) {
+            m_dockerAutoSetupBlocked = false;
+            if (!m_lastDockerArgs.isEmpty()) {
+                m_mode = m_modeBeforeSetup;
+                if (m_mode == Mode::DockerList) {
+                    m_buffer.clear();
+                    m_dockerTable->setRowCount(0);
+                }
+                m_errBuffer.clear();
+                setBusy(true);
+                m_runner->start(QStringLiteral("docker"), m_lastDockerArgs);
+                return;
+            }
+            setBusy(false);
+            m_mode = Mode::Idle;
+            refreshAll();
+            return;
+        }
+        if (code == 126 || code == 127)
+            m_output->append(QStringLiteral("Docker access setup was cancelled.") + QLatin1Char('\n'));
+        else
+            m_output->append(QStringLiteral("Docker access setup failed.") + QLatin1Char('\n'));
+        m_dockerAutoSetupBlocked = true;
+        setBusy(false);
+        if (m_modeBeforeSetup == Mode::DockerList) {
+            m_mode = Mode::DockerList;
+            refreshDistrobox();
+            return;
+        }
+        m_mode = Mode::Idle;
+        return;
+    }
+
     if (m_mode == Mode::DockerList) {
+        if (code != 0 && !m_dockerSetupTried && !m_dockerAutoSetupBlocked
+            && isDockerAccessError(m_errBuffer + m_buffer)) {
+            startDockerAccessSetup(false);
+            return;
+        }
         for (const QString &line : ProcessRunner::parseDockerPsOutput(m_buffer)) {
             const QStringList p = line.split(QLatin1Char('\t'));
             const int row = m_dockerTable->rowCount();
@@ -752,9 +898,15 @@ void ContainersPage::onFinished(int code, QProcess::ExitStatus st)
         m_mode = Mode::Idle;
         return;
     }
+    if (code != 0 && m_mode == Mode::Action && !m_dockerSetupTried
+        && m_dockerCommandActive && isDockerAccessError(m_errBuffer)) {
+        startDockerAccessSetup(false);
+        return;
+    }
     m_output->append(ProcessRunner::formatResult(code, st));
     setBusy(false);
     m_mode = Mode::Idle;
+    m_lastDockerArgs.clear();
     if (code == 0)
         refreshAll();
 }

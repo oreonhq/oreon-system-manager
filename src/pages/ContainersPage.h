@@ -47,6 +47,8 @@ private:
     void flatpakUninstall();
 
     void installDocker();
+    void runDocker(const QStringList &args);
+    void startDockerAccessSetup(bool installFirst);
     void installDistrobox();
     void setBusy(bool busy);
     void onOutput(const QString &text, bool isStdout);
@@ -68,5 +70,11 @@ private:
     OutputPanel *m_output = nullptr;
     ProcessRunner *m_runner = nullptr;
     QString m_buffer;
-    enum class Mode { Idle, DockerList, DistroList, FlatpakList, Action } m_mode = Mode::Idle;
+    QString m_errBuffer;
+    QStringList m_lastDockerArgs;
+    bool m_dockerSetupTried = false;
+    bool m_dockerAutoSetupBlocked = false;
+    bool m_dockerCommandActive = false;
+    enum class Mode { Idle, DockerList, DistroList, FlatpakList, Action, DockerSetup } m_mode = Mode::Idle;
+    Mode m_modeBeforeSetup = Mode::Idle;
 };
