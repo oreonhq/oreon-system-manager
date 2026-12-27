@@ -24,9 +24,13 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
+#include <QShowEvent>
+#include <QFileInfo>
 
+#include <grp.h>
 #include <pwd.h>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -194,33 +198,268 @@ QString dockerAccessScript(bool installFirst)
 {
     QString script;
     if (installFirst)
-        script += QStringLiteral("dnf install --assumeyes docker || exit 1\n");
-    script += QStringLiteral(
-        "user=$1\n"
-        "[ -n \"$user\" ] || { echo 'No user name given.' >&2; exit 1; }\n"
-        "groupadd -f docker || exit 1\n"
-        "usermod -aG docker \"$user\" || exit 1\n"
-        // docker.socket refuses to start while the docker group is missing,
-        // and a failed socket blocks docker.service, so reset and start both.
-        "systemctl reset-failed docker.socket docker.service >/dev/null 2>&1\n"
-        "systemctl enable docker.socket docker.service >/dev/null 2>&1\n"
-        "systemctl start docker.socket || exit 1\n"
-        "systemctl start docker.service || exit 1\n"
-        "i=0\n"
-        "while [ ! -S /var/run/docker.sock ] && [ $i -lt 10 ]; do sleep 1; i=$((i+1)); done\n"
-        "[ -S /var/run/docker.sock ] || { echo 'Docker socket did not appear.' >&2; exit 1; }\n"
-        // Group membership only applies after the next login, so grant this
-        // user access to the socket directly for the current session.
-        "if ! command -v setfacl >/dev/null 2>&1; then\n"
-        "  dnf install --assumeyes acl >/dev/null 2>&1\n"
-        "fi\n"
-        "if command -v setfacl >/dev/null 2>&1; then\n"
-        "  setfacl -m \"u:$user:rw\" /var/run/docker.sock || exit 1\n"
-        "else\n"
-        "  echo 'setfacl is not available. Log out and back in to use Docker.' >&2\n"
-        "fi\n"
-        "exit 0\n");
+        script += QStringLiteral(
+            "dnf install --assumeyes docker || exit 1\n"
+            "if ! command -v docker >/dev/null 2>&1; then\n"
+            "  dnf install --assumeyes docker-cli || exit 1\n"
+            "fi\n");
+    script += QString::fromUtf8(R"OSM_SCRIPT(
+user=$1
+[ -n "$user" ] || { echo 'No user name given.' >&2; exit 1; }
+id -u "$user" >/dev/null 2>&1 || { echo "Unknown user: $user" >&2; exit 1; }
+
+fail_service() {
+    echo "$1 failed to start." >&2
+    systemctl --no-pager --full status "$1" >&2 2>&1 || true
+    journalctl -u "$1" -n 15 --no-pager >&2 2>&1 || true
+    exit 1
+}
+
+groupadd -f docker || exit 1
+if ! id -nG "$user" | tr ' ' '\n' | grep -qx docker; then
+    usermod -aG docker "$user" || exit 1
+fi
+if ! id -nG "$user" | tr ' ' '\n' | grep -qx docker; then
+    echo "Could not add $user to the docker group." >&2
+    exit 1
+fi
+
+if ! systemctl is-active --quiet docker.service; then
+    if ! command -v python3 >/dev/null 2>&1; then
+        dnf install --assumeyes python3 || exit 1
+    fi
+    python3 - <<'OSM_DOCKER_CONFIG' || exit 1
+import json, os, re, shlex, shutil, subprocess, sys, tempfile
+
+def executable(path):
+    return isinstance(path, str) and os.path.isabs(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+def fail(message):
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+def write_atomic(path, data):
+    target = os.path.realpath(path)
+    directory = os.path.dirname(target)
+    os.makedirs(directory, exist_ok=True)
+    previous = os.stat(target) if os.path.exists(target) else None
+    fd, tmp = tempfile.mkstemp(prefix=".oreon-system-manager-", dir=directory)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(data)
+        os.chmod(tmp, (previous.st_mode & 0o7777) if previous else 0o644)
+        if previous:
+            os.chown(tmp, previous.st_uid, previous.st_gid)
+        return tmp, target
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+def commit(tmp, target):
+    os.replace(tmp, target)
+    if shutil.which("restorecon"):
+        subprocess.run(["restorecon", target], check=False)
+
+def show(unit):
+    return subprocess.check_output(["systemctl", "show", "-p", "ExecStart", "--value", unit], text=True)
+
+# Some Oreon containerd packages install the binary in /usr/bin but ship a
+# unit that starts /usr/local/bin/containerd.
+containerd = show("containerd.service")
+if ("path=/usr/local/bin/containerd ;" in containerd
+        and not executable("/usr/local/bin/containerd")
+        and executable("/usr/bin/containerd")):
+    tmp, target = write_atomic(
+        "/etc/systemd/system/containerd.service.d/90-oreon-system-manager.conf",
+        "[Service]\nExecStart=\nExecStart=/usr/bin/containerd\n")
+    commit(tmp, target)
+
+out = show("docker.service")
+match = re.search(r"argv\[\]=(.*?) ; ignore_errors=", out)
+args = shlex.split(match.group(1)) if match else []
+config_path = "/etc/docker/daemon.json"
+flags = {}
+for i, arg in enumerate(args[1:], 1):
+    name, sep, value = arg.partition("=")
+    if name in ("--config-file", "--userland-proxy", "--userland-proxy-path"):
+        if not sep:
+            if name == "--userland-proxy":
+                value = "true"
+            elif i + 1 < len(args):
+                value = args[i + 1]
+        flags[name] = value
+if "--config-file" in flags:
+    config_path = flags["--config-file"]
+
+config = {}
+if os.path.exists(config_path):
+    try:
+        with open(config_path, encoding="utf-8-sig") as f:
+            content = f.read()
+        config = json.loads(content) if content.strip() else {}
+    except (OSError, ValueError) as e:
+        fail("Could not read %s: %s" % (config_path, e))
+    if not isinstance(config, dict):
+        fail("%s must contain a JSON object." % config_path)
+
+disabled = config.get("userland-proxy", True) is False
+if "--userland-proxy" in flags:
+    disabled = flags["--userland-proxy"].lower() in ("false", "0", "f", "no")
+
+configured = flags.get("--userland-proxy-path", config.get("userland-proxy-path", ""))
+proxy = None
+for directory in ("/usr/local/libexec/docker", "/usr/libexec/docker",
+                  "/usr/local/lib/docker", "/usr/lib/docker"):
+    candidate = os.path.join(directory, "docker-proxy")
+    if executable(candidate):
+        proxy = candidate
+        break
+if not proxy:
+    found = shutil.which("docker-proxy", path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    if executable(found):
+        proxy = found
+
+if not disabled and not executable(configured) and not (not configured and proxy):
+    if "--userland-proxy" in flags or "--userland-proxy-path" in flags:
+        fail("The docker.service command sets an invalid userland proxy option. Check: systemctl cat docker.service")
+    if proxy:
+        config["userland-proxy-path"] = proxy
+        print("Using Docker userland proxy at %s." % proxy)
+    else:
+        config["userland-proxy"] = False
+        config.pop("userland-proxy-path", None)
+        print("docker-proxy is not installed. Disabling the Docker userland proxy in %s." % config_path)
+    tmp, target = write_atomic(config_path, json.dumps(config, indent=2) + "\n")
+    try:
+        dockerd = shutil.which("dockerd") or "/usr/bin/dockerd"
+        result = subprocess.run([dockerd, "--validate", "--config-file", tmp])
+        if result.returncode != 0:
+            fail("The updated Docker configuration is invalid. %s was not changed." % config_path)
+        commit(tmp, target)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+OSM_DOCKER_CONFIG
+
+    systemctl daemon-reload || exit 1
+
+    if systemctl cat containerd.service >/dev/null 2>&1; then
+        if ! systemctl is-active --quiet containerd.service; then
+            systemctl stop containerd.service || exit 1
+            systemctl reset-failed containerd.service >/dev/null 2>&1 || true
+            timeout 45 systemctl start containerd.service || fail_service containerd.service
+        fi
+    fi
+
+    systemctl stop docker.service || exit 1
+    systemctl reset-failed docker.socket docker.service >/dev/null 2>&1 || true
+fi
+
+systemctl enable docker.socket docker.service || exit 1
+systemctl reset-failed docker.socket >/dev/null 2>&1 || true
+timeout 30 systemctl start docker.socket || fail_service docker.socket
+timeout 60 systemctl start docker.service || fail_service docker.service
+
+i=0
+while [ ! -S /var/run/docker.sock ] && [ "$i" -lt 10 ]; do
+    sleep 1
+    i=$((i+1))
+done
+[ -S /var/run/docker.sock ] || { echo 'Docker socket did not appear.' >&2; exit 1; }
+
+# Membership in the docker group is persistent. Oreon System Manager uses sg
+# to activate that group for its commands until the user logs in again.
+if [ "$(id -u "$user")" != 0 ]; then
+    if [ ! -x /usr/bin/sg ] && [ ! -x /bin/sg ]; then
+        echo 'The sg command is missing. Install shadow-utils or log out and back in to use Docker.' >&2
+        exit 1
+    fi
+fi
+
+if command -v docker >/dev/null 2>&1; then
+    docker -H unix:///var/run/docker.sock version --format '{{.Server.Version}}' >/dev/null || {
+        echo 'Docker started, but its API is not responding.' >&2
+        fail_service docker.service
+    }
+fi
+exit 0
+)OSM_SCRIPT");
     return script;
+}
+
+QString shellQuote(QString value)
+{
+    value.replace(QStringLiteral("'"), QStringLiteral("'\\''"));
+    return QLatin1Char('\'') + value + QLatin1Char('\'');
+}
+
+QString dockerGroupShell()
+{
+    for (const QString &path : {QStringLiteral("/usr/bin/sg"), QStringLiteral("/bin/sg")}) {
+        if (QFileInfo(path).isExecutable())
+            return path;
+    }
+    return {};
+}
+
+// Group membership added during this login is not in the current session yet.
+// Only use sg for users already authorized by the group database.
+bool needsDockerGroup()
+{
+    if (geteuid() == 0 || dockerGroupShell().isEmpty())
+        return false;
+    if (access("/var/run/docker.sock", R_OK | W_OK) == 0)
+        return false;
+
+    const struct group *gr = getgrnam("docker");
+    if (!gr)
+        return false;
+    const gid_t dockerGid = gr->gr_gid;
+    if (getegid() == dockerGid)
+        return false;
+
+    const int count = getgroups(0, nullptr);
+    if (count > 0) {
+        std::vector<gid_t> groups(static_cast<size_t>(count));
+        const int n = getgroups(count, groups.data());
+        for (int i = 0; i < n; ++i) {
+            if (groups[static_cast<size_t>(i)] == dockerGid)
+                return false;
+        }
+    }
+
+    const struct passwd *pw = getpwuid(geteuid());
+    if (!pw)
+        return false;
+    const QByteArray name(pw->pw_name);
+    const gid_t primary = pw->pw_gid;
+    int n = 32;
+    std::vector<gid_t> configured(static_cast<size_t>(n));
+    while (getgrouplist(name.constData(), primary, configured.data(), &n) < 0) {
+        if (n <= static_cast<int>(configured.size()))
+            n = static_cast<int>(configured.size()) * 2;
+        configured.resize(static_cast<size_t>(n));
+    }
+    for (int i = 0; i < n; ++i) {
+        if (configured[static_cast<size_t>(i)] == dockerGid)
+            return true;
+    }
+    return false;
+}
+
+QString dockerGroupCommand(const QString &program, const QStringList &args)
+{
+    QString command = QStringLiteral("exec ") + shellQuote(program);
+    for (const QString &arg : args)
+        command += QLatin1Char(' ') + shellQuote(arg);
+    return command;
+}
+
+QStringList dockerListArgs()
+{
+    return {QStringLiteral("ps"), QStringLiteral("-a"),
+            QStringLiteral("--format"), QStringLiteral("{{.Names}}\t{{.Status}}\t{{.Image}}")};
 }
 
 bool isDockerAccessError(const QString &text)
@@ -270,7 +509,35 @@ ContainersPage::ContainersPage(QWidget *parent)
         setBusy(false);
     });
 
-    refreshAll();
+    m_dockerEmpty->setVisible(!toolExists(QStringLiteral("docker")));
+    m_distroEmpty->setVisible(!toolExists(QStringLiteral("distrobox")));
+}
+
+void ContainersPage::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    if (!m_loaded) {
+        m_loaded = true;
+        refreshAll();
+    }
+}
+
+void ContainersPage::startContainerCommand(const QString &program, const QStringList &args)
+{
+    if (needsDockerGroup()) {
+        m_runner->start(dockerGroupShell(),
+                        {QStringLiteral("docker"), QStringLiteral("-c"), dockerGroupCommand(program, args)});
+    } else {
+        m_runner->start(program, args);
+    }
+}
+
+void ContainersPage::showDockerProblem(const QString &error)
+{
+    const bool denied = error.contains(QLatin1String("permission denied"), Qt::CaseInsensitive);
+    m_dockerHint->setText(denied ? QStringLiteral("No access to Docker.")
+                                 : QStringLiteral("Docker is not running."));
+    m_dockerProblem->show();
 }
 
 bool ContainersPage::toolExists(const QString &name) const
@@ -337,8 +604,25 @@ void ContainersPage::buildDockerTab()
     row->addStretch(1);
     lay->addLayout(row);
 
-    m_dockerHint = new QLabel(page); // kept for compatibility; unused visually
-    m_dockerHint->hide();
+    m_dockerProblem = new QWidget(page);
+    auto *problemLay = new QHBoxLayout(m_dockerProblem);
+    problemLay->setContentsMargins(0, 0, 0, 0);
+    m_dockerHint = new QLabel(m_dockerProblem);
+    m_dockerSetupButton = new QPushButton(QStringLiteral("Set up Docker"), m_dockerProblem);
+    problemLay->addWidget(m_dockerHint);
+    problemLay->addWidget(m_dockerSetupButton);
+    problemLay->addStretch(1);
+    lay->insertWidget(1, m_dockerProblem);
+    m_dockerProblem->hide();
+    connect(m_dockerSetupButton, &QPushButton::clicked, this, [this]() {
+        if (m_mode == Mode::DockerSetup)
+            return;
+        m_mode = Mode::DockerList;
+        m_lastDockerArgs = dockerListArgs();
+        m_dockerCommandActive = true;
+        m_errBuffer.clear();
+        startDockerAccessSetup(false);
+    });
 
     m_tabs->addTab(page, QStringLiteral("Docker"));
 }
@@ -455,6 +739,7 @@ void ContainersPage::buildFlatpakTab()
 
 void ContainersPage::refreshAll()
 {
+    m_loaded = true;
     refreshDocker();
 }
 
@@ -493,11 +778,15 @@ void ContainersPage::runDocker(const QStringList &args)
     m_dockerCommandActive = true;
     m_dockerSetupTried = false;
     m_errBuffer.clear();
-    m_runner->start(QStringLiteral("docker"), args);
+    startContainerCommand(QStringLiteral("docker"), args);
 }
 
 void ContainersPage::startDockerAccessSetup(bool installFirst)
 {
+    if (!isVisible()) {
+        setBusy(false);
+        return;
+    }
     m_dockerSetupTried = true;
     m_modeBeforeSetup = m_mode;
     m_mode = Mode::DockerSetup;
@@ -516,6 +805,7 @@ void ContainersPage::refreshDocker()
     m_dockerEmpty->setVisible(!has);
     m_dockerTable->setVisible(has);
     if (!has) {
+        m_dockerProblem->hide();
         refreshDistrobox();
         return;
     }
@@ -527,13 +817,10 @@ void ContainersPage::refreshDocker()
     m_dockerTable->setRowCount(0);
     m_output->collapse();
     setBusy(true);
-    m_lastDockerArgs = {QStringLiteral("ps"), QStringLiteral("-a"),
-                        QStringLiteral("--format"), QStringLiteral("{{.Names}}\t{{.Status}}\t{{.Image}}")};
+    m_lastDockerArgs = dockerListArgs();
     m_dockerSetupTried = false;
     m_dockerCommandActive = true;
-    m_runner->start(QStringLiteral("docker"),
-                    {QStringLiteral("ps"), QStringLiteral("-a"),
-                     QStringLiteral("--format"), QStringLiteral("{{.Names}}\t{{.Status}}\t{{.Image}}")});
+    startContainerCommand(QStringLiteral("docker"), m_lastDockerArgs);
 }
 
 void ContainersPage::refreshDistrobox()
@@ -553,7 +840,7 @@ void ContainersPage::refreshDistrobox()
     m_output->collapse();
     setBusy(true);
     m_dockerCommandActive = false;
-    m_runner->start(QStringLiteral("distrobox"), {QStringLiteral("list")});
+    startContainerCommand(QStringLiteral("distrobox"), {QStringLiteral("list")});
 }
 
 void ContainersPage::refreshFlatpak()
@@ -698,7 +985,7 @@ void ContainersPage::distroCreate()
     emit activity(QStringLiteral("distrobox create %1").arg(name));
     // --yes answers the image download prompt, which otherwise waits on stdin.
     m_dockerCommandActive = false;
-    m_runner->start(QStringLiteral("distrobox"), {QStringLiteral("create"), QStringLiteral("--yes"),
+    startContainerCommand(QStringLiteral("distrobox"), {QStringLiteral("create"), QStringLiteral("--yes"),
                                                  QStringLiteral("-n"), name, QStringLiteral("-i"), image});
 }
 void ContainersPage::distroEnter()
@@ -723,6 +1010,16 @@ void ContainersPage::distroEnter()
         args << QStringLiteral("-e") << QStringLiteral("distrobox") << QStringLiteral("enter") << n;
     else
         args << QStringLiteral("-e") << QStringLiteral("distrobox enter ") + n;
+    if (needsDockerGroup()) {
+        const QString command = dockerGroupCommand(QStringLiteral("distrobox"),
+                                                   {QStringLiteral("enter"), n});
+        if (args.size() == 4) {
+            args = args.mid(0, 1) + QStringList{dockerGroupShell(), QStringLiteral("docker"),
+                                               QStringLiteral("-c"), command};
+        } else {
+            args = {QStringLiteral("-e"), shellQuote(dockerGroupShell()) + QStringLiteral(" docker -c ") + shellQuote(command)};
+        }
+    }
     QProcess::startDetached(term, args);
     emit activity(QStringLiteral("Opened terminal for %1").arg(n));
 }
@@ -732,7 +1029,7 @@ void ContainersPage::distroStop()
     if (n.isEmpty()) return;
     m_mode = Mode::Action; m_output->clear(); m_output->expand(); setBusy(true);
     m_dockerCommandActive = false;
-    m_runner->start(QStringLiteral("distrobox"), {QStringLiteral("stop"), n});
+    startContainerCommand(QStringLiteral("distrobox"), {QStringLiteral("stop"), n});
 }
 void ContainersPage::distroRemove()
 {
@@ -746,7 +1043,7 @@ void ContainersPage::distroRemove()
     m_mode = Mode::Action; m_output->clear(); m_output->expand(); setBusy(true);
     emit activity(QStringLiteral("distrobox rm %1").arg(n));
     m_dockerCommandActive = false;
-    m_runner->start(QStringLiteral("distrobox"), {QStringLiteral("rm"), QStringLiteral("-f"), n});
+    startContainerCommand(QStringLiteral("distrobox"), {QStringLiteral("rm"), QStringLiteral("-f"), n});
 }
 void ContainersPage::distroExport()
 {
@@ -758,7 +1055,7 @@ void ContainersPage::distroExport()
     if (!ok || app.isEmpty()) return;
     m_mode = Mode::Action; m_output->clear(); m_output->expand(); setBusy(true);
     m_dockerCommandActive = false;
-    m_runner->start(QStringLiteral("distrobox"),
+    startContainerCommand(QStringLiteral("distrobox"),
                     {QStringLiteral("enter"), n, QStringLiteral("--"),
                      QStringLiteral("distrobox-export"), QStringLiteral("--app"), app});
 }
@@ -817,7 +1114,7 @@ void ContainersPage::onFinished(int code, QProcess::ExitStatus st)
                 }
                 m_errBuffer.clear();
                 setBusy(true);
-                m_runner->start(QStringLiteral("docker"), m_lastDockerArgs);
+                startContainerCommand(QStringLiteral("docker"), m_lastDockerArgs);
                 return;
             }
             setBusy(false);
@@ -841,10 +1138,15 @@ void ContainersPage::onFinished(int code, QProcess::ExitStatus st)
     }
 
     if (m_mode == Mode::DockerList) {
-        if (code != 0 && !m_dockerSetupTried && !m_dockerAutoSetupBlocked
-            && isDockerAccessError(m_errBuffer + m_buffer)) {
-            startDockerAccessSetup(false);
-            return;
+        // Listing containers is passive. Privileged setup requires a user action.
+        const QString error = m_errBuffer + m_buffer;
+        if (code != 0 && isDockerAccessError(error)) {
+            showDockerProblem(error);
+        } else if (code == 0) {
+            m_dockerProblem->hide();
+        } else {
+            m_dockerHint->setText(QStringLiteral("Could not list Docker containers."));
+            m_dockerProblem->show();
         }
         for (const QString &line : ProcessRunner::parseDockerPsOutput(m_buffer)) {
             const QStringList p = line.split(QLatin1Char('\t'));
@@ -898,10 +1200,14 @@ void ContainersPage::onFinished(int code, QProcess::ExitStatus st)
         m_mode = Mode::Idle;
         return;
     }
-    if (code != 0 && m_mode == Mode::Action && !m_dockerSetupTried
-        && m_dockerCommandActive && isDockerAccessError(m_errBuffer)) {
+    if (code != 0 && m_mode == Mode::Action && !m_dockerSetupTried && !m_dockerAutoSetupBlocked
+        && m_dockerCommandActive && isVisible() && isDockerAccessError(m_errBuffer)) {
         startDockerAccessSetup(false);
         return;
+    }
+    if (code != 0 && m_mode == Mode::Action && m_dockerCommandActive
+        && isDockerAccessError(m_errBuffer)) {
+        showDockerProblem(m_errBuffer);
     }
     m_output->append(ProcessRunner::formatResult(code, st));
     setBusy(false);

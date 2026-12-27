@@ -4,6 +4,7 @@
 #include <QWidget>
 
 class QTabWidget;
+class QShowEvent;
 class QTableWidget;
 class QPushButton;
 class QLabel;
@@ -19,6 +20,9 @@ public:
 
 signals:
     void activity(const QString &message);
+
+protected:
+    void showEvent(QShowEvent *event) override;
 
 private:
     void buildDockerTab();
@@ -48,6 +52,8 @@ private:
 
     void installDocker();
     void runDocker(const QStringList &args);
+    void startContainerCommand(const QString &program, const QStringList &args);
+    void showDockerProblem(const QString &error);
     void startDockerAccessSetup(bool installFirst);
     void installDistrobox();
     void setBusy(bool busy);
@@ -63,6 +69,8 @@ private:
     QTableWidget *m_distroTable = nullptr;
     QTableWidget *m_flatpakTable = nullptr;
     QLabel *m_dockerHint = nullptr;
+    QWidget *m_dockerProblem = nullptr;
+    QPushButton *m_dockerSetupButton = nullptr;
     QLabel *m_distroHint = nullptr;
     QLabel *m_flatpakHint = nullptr;
     QWidget *m_dockerEmpty = nullptr;
@@ -75,6 +83,7 @@ private:
     bool m_dockerSetupTried = false;
     bool m_dockerAutoSetupBlocked = false;
     bool m_dockerCommandActive = false;
+    bool m_loaded = false;
     enum class Mode { Idle, DockerList, DistroList, FlatpakList, Action, DockerSetup } m_mode = Mode::Idle;
     Mode m_modeBeforeSetup = Mode::Idle;
 };
